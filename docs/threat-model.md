@@ -16,11 +16,15 @@ Blobs are **content-encrypted, opaque objects**. Do not describe the cold tier a
 snapshot manifest and full re-hash, not on the provider.
 
 ## Eviction trust boundary
-Eviction follows the `trust-the-cloud` contract: a source is deleted after cloud confirmation of
-the current head plus local snapshot/re-hash/safety gates, **without** an immediate download-back
-test. Consequently, provider-side corruption or loss that happens after confirmation may remain
-undetected until a later restore, unless another independent copy or verification mechanism
-catches it earlier. Mitigations available in this code: periodic `cloud_asset_restore.py` runs
-(recorded, not mandatory), strict cloud audits (`vault_v2_audit.py`, `verify-batch
---require-cloud`), and three-copy replication of catalog + manifests so a lost tree is always
-describable. None of these makes the cold tier a backup.
+Ordinary eviction relies on the current cloud-confirmed version and matching
+local evidence. The v2 metadata comparator cannot detect a byte change that
+preserves every recorded attribute. The v3 batch executor additionally checks
+file sizes and content digests. Neither executor requires a fresh cloud download
+by default. Deployments that require extra proof for a batch must withhold that
+batch until the requested check succeeds.
+
+Provider loss after confirmation may surface only during recovery. A successful
+restore from cached blobs demonstrates local recoverability of those blobs.
+Use fresh downloads to test cloud retrieval and compare the result with the
+expected manifest. Independent copies protect against loss of the only replica.
+Pager SQL dumps and full databases contain private metadata in plaintext.

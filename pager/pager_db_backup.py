@@ -1,31 +1,22 @@
 #!/usr/bin/env python3
-"""Back up the page table's authoritative rows, not its rebuildable index.
+"""Back up pager state without copying its rebuildable search index by default.
 
-Measured <date>: the table is 1.26GB on the Mac and 3.47GB on the hostb, yet
-the rows that actually decide whether local bytes may be deleted -- ``pages``,
-``pager_meta``, ``asset_file_sources`` -- serialise to 0.98MB.  The remaining
-99.9% is ``asset_files`` plus its FTS shadow tables: a search index over 1.03M
-cloud file paths that ``WorkspacePager._sync_asset_files`` regenerates from the
-21MB manifest directory, keyed on each manifest's mtime/size.
-
-So a full-file copy costs ~1280x the data it protects, which in practice means
-backups are taken rarely and pruned aggressively -- exactly the wrong trade for
-the one table whose corruption is unrecoverable.  A slim dump is cheap enough to
-take before every risky mutation and keep many generations of.
-
-Restore is deliberately two steps: load the rows, then run a pager sync to
-rebuild the index.  Skipping the second step leaves ``cloud_asset_find`` blind,
-so the restore path prints the command rather than assuming it was run.
+Slim dumps contain SQL rows for the three authority tables. Restore into an
+existing compatible schema, sync manifests and verify search coverage before
+using it. Full backups use SQLite's online backup API to include committed WAL
+changes. Treat both forms as private and use trusted restore inputs only.
 """
 from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import os
-import shutil
 import sqlite3
 import sys
+import tempfile
 import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 DB = Path.home() / ".coldstore/state/workspace_pages.db"
@@ -34,6 +25,7 @@ BACKUP_DIR = Path.home() / ".coldstore/cron/pager_backups"
 # asset_file_sources is small and carries the manifest mtime/size fingerprints,
 # so keeping it lets the rebuild skip unchanged manifests instead of redoing all.
 AUTHORITY_TABLES = ("pages", "pager_meta", "asset_file_sources")
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
 def _literal(value) -> str:
@@ -43,31 +35,76 @@ def _literal(value) -> str:
         return repr(value)
     if isinstance(value, bytes):
         return "X'" + value.hex() + "'"
+    if "\0" in value:
+        return "CAST(X'" + value.encode("utf-8").hex() + "' AS TEXT)"
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _check_destination(source: Path, target: Path) -> None:
+    # A missing WAL or journal can appear as soon as a writer starts.
+    reserved = [source] + [Path(str(source) + suffix) for suffix in SQLITE_SIDECARS]
+    if target.is_symlink() or target in reserved:
+        raise ValueError("REFUSE_UNSAFE_BACKUP_TARGET")
+    if target.exists() and (not target.is_file() or any(
+            path.exists() and target.samefile(path) for path in reserved)):
+        raise ValueError("REFUSE_UNSAFE_BACKUP_TARGET")
+    if any(Path(str(target) + suffix).exists() for suffix in SQLITE_SIDECARS):
+        raise ValueError("REFUSE_BACKUP_TARGET_HAS_SQLITE_SIDECARS")
+
+
+@contextmanager
+def _staged_backup(db: Path, out: Path):
+    """Keep the published generation intact until every writer has closed."""
+    source = db.resolve(strict=True)
+    target = out.parent.resolve(strict=True) / out.name
+    _check_destination(source, target)
+    raw = tempfile.NamedTemporaryFile(dir=target.parent, prefix=".pager-", delete=False)
+    staged = Path(raw.name)
+    try:
+        with raw:
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
+                conn.execute("BEGIN")
+                yield conn, raw
+            raw.flush()
+            os.fsync(raw.fileno())
+        _check_destination(source, target)
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
 def dump_slim(db: Path, out: Path) -> dict:
-    """Serialise the authoritative tables to a gzipped SQL script."""
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    counts, started = {}, time.time()
-    with gzip.open(out, "wt", encoding="utf-8") as fh:
-        fh.write(f"-- pager slim backup from {db}\n-- generated {time.time():.0f}\n")
-        fh.write("BEGIN;\n")
-        for table in AUTHORITY_TABLES:
-            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
-            if not cols:
-                counts[table] = 0
-                continue
-            fh.write(f"DELETE FROM {table};\n")
-            n = 0
-            for row in conn.execute(f"SELECT * FROM {table}"):
-                fh.write(f"INSERT INTO {table} VALUES({','.join(_literal(v) for v in row)});\n")
-                n += 1
-            counts[table] = n
-        fh.write("COMMIT;\n")
-    conn.close()
-    return {"tables": counts, "bytes": out.stat().st_size,
-            "seconds": round(time.time() - started, 2)}
+    """Stream all authority rows from one read transaction to a private gzip."""
+    counts, started = {}, time.monotonic()
+    with _staged_backup(db, out) as (conn, raw):
+        # Suppress the staging filename in the gzip header. Filenames must
+        # never be interpolated into executable SQL, even inside comments.
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw) as compressed:
+            with io.TextIOWrapper(compressed, encoding="utf-8") as fh:
+                fh.write(f"-- pager slim backup generated {time.time():.0f}\nBEGIN;\n")
+                for table in AUTHORITY_TABLES:
+                    rows = conn.execute(f"SELECT * FROM {table}")
+                    fh.write(f"DELETE FROM {table};\n")
+                    n = 0
+                    for row in rows:
+                        values = ",".join(_literal(v) for v in row)
+                        fh.write(f"INSERT INTO {table} VALUES({values});\n")
+                        n += 1
+                    counts[table] = n
+                fh.write("COMMIT;\n")
+        size = raw.tell()
+    return {"tables": counts, "bytes": size,
+            "seconds": round(time.monotonic() - started, 2)}
+
+
+def dump_full(db: Path, out: Path) -> int:
+    """Include the index and committed changes still in the source WAL."""
+    with _staged_backup(db, out) as (conn, raw):
+        with closing(sqlite3.connect(raw.name)) as dest:
+            conn.backup(dest)
+        size = os.fstat(raw.fileno()).st_size
+    return size
 
 
 def restore_slim(db: Path, script: Path) -> dict:
@@ -110,8 +147,8 @@ def main() -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if args.full:
         out = BACKUP_DIR / f"workspace_pages.db.bak-{args.label}-{stamp}"
-        shutil.copy2(args.db, out)
-        print(f"FULL {out} bytes={out.stat().st_size}")
+        size = dump_full(args.db, out)
+        print(f"FULL {out} bytes={size}")
         return 0
     out = BACKUP_DIR / f"pages-slim-{args.label}-{stamp}.sql.gz"
     info = dump_slim(args.db, out)

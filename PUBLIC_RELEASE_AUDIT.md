@@ -1,6 +1,10 @@
-# PUBLIC_RELEASE_AUDIT — coldstore (release candidate v3, new repository object)
+# Coldstore release audit
 
-Status: **private candidate; not yet public**. Second-agent review required before visibility change.
+## Historical record of the initial release candidate
+
+Sections A–H describe the original pre-publication review. The original repository
+creation and single-commit checks apply to that initial snapshot. Subsequent updates
+retain the public history. See section I for the current maintenance candidate.
 
 ## A. Repository
 - Candidate: `uestcyang/coldstore-release` (private), a **new GitHub repository object** created for
@@ -73,3 +77,23 @@ Run identically on macOS control host and Linux storage host.
   that repository stays private and is not referenced by this one.
 - The cold tier is not a backup: after cloud confirmation, provider-side corruption is only caught by a later
   restore test or by replicated metadata making the loss describable (section E).
+
+## I. Pager backup and archive documentation update
+
+The maintenance candidate changes the pager backup utility, its offline fixtures
+and public documentation. The archive executors, deletion gates, policy defaults
+and cloud adapters are unchanged. The update preserves the existing public history.
+
+The isolated Linux run reported 221 pager tests with two skips, 10 archive tests
+and 67 workspace CLI assertions. The isolated home had no live page table, and the
+control-host WebSocket probe was unavailable. The backup tests use temporary
+databases and cover a concurrent WAL commit, full-copy WAL inclusion, publication
+failures, source aliases and restoration of authority rows.
+
+The working tree passed the release-mode privacy scan with an external denylist
+and zero findings. Clean-clone checks on the final commit and any independent
+review are separate release steps. No live cloud operation was part of these tests.
+
+The page table contains sensitive metadata. Private file permissions and atomic
+replacement protect local generation handling. Keep backups encrypted separately
+when storing or transferring them. A pager snapshot alone cannot recover an asset.

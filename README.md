@@ -29,7 +29,7 @@ eviction** chain that must pass before a single source byte is deleted.
                                                               │
                         archive layer: snapshot → GPG(AES256) → 1 GB shards
                         → desktop-client upload → cloud confirm (head + audit)
-                        → live source == archive-time snapshot → full re-hash
+                        → compare live source with its recorded snapshot
                         → handle/path safety → only then delete source
 ```
 
@@ -38,7 +38,7 @@ eviction** chain that must pass before a single source byte is deleted.
 | dir | what | runs on |
 |---|---|---|
 | `pager/` | `ws` CLI, page table, policy watermarks, liveness/consistency probes, eviction planner, maintenance ticks, HANDOFF lint, DB backup | both hosts |
-| `archive/` | encrypted shard streamer, ledgers, versioned logical vault (sqlite), restore verifier, eviction executor with 8 gates, blob GC, delete gate | control host drives the desktop client; storage host runs verification |
+| `archive/` | encrypted shard streamer, ledgers, versioned logical vault (sqlite), restore verifier, version-specific eviction checks, blob GC, delete gate | control host drives the desktop client; storage host runs verification |
 
 The cloud transport is deliberately the vendor's **official desktop client driven over its
 DevTools port** (`archive/baidu_client_download.py`). No cookies, no undocumented HTTP APIs,
@@ -46,21 +46,54 @@ no account keys in code. Swap that one module to target another provider.
 
 ## Guarantees the code enforces (not the docs)
 
-- **Eviction contract ("trust-the-cloud").** Eviction does *not* require an immediate
-  download-back restore test. A source may be deleted only when the current cloud-confirmed
-  head, the archive-time snapshot proof, live-source/snapshot consistency, current-version
-  identity, metadata/audit gates, path safety, and open-handle/process safety gates all pass.
-  Any gate failing leaves the source. Restore verification (`archive/cloud_asset_restore.py`)
-  remains available and may be recorded, but it is not a mandatory prerequisite for every
-  eviction. **Residual risk:** provider-side corruption that happens *after* cloud confirmation
-  may remain undetected until a later restore, unless another independent copy or verification
-  mechanism catches it earlier (see `docs/threat-model.md`).
+- **Ordinary cloud confirmation.** The v2 executor checks the current cloud-confirmed
+  whole-root version, its replicated manifest, audit and snapshot evidence, allowed path,
+  open handles and processes. It compares the live tree with the recorded metadata or
+  content fingerprint and rechecks the version and snapshot before removing the source.
+  A partial upload or a head covering only selected files cannot authorize root removal.
+- **Strict batches.** Logical Vault v3 additionally requires a fresh
+  `verify-batch --require-cloud` verdict of `STRICT_AUDIT_PASS`, complete units and
+  objects, no active unit lease or pin, and a full local comparison of file paths,
+  sizes and digests. A strict audit alone gives no proof of a successful restore.
+- **Restore policy.** The ordinary executors can proceed without an immediate download.
+  If a particular batch requires extra readback or restore evidence, keep that batch
+  local until its own checks pass. The public executors do not enforce external batch
+  exceptions. Provider-side corruption can remain undetected until a later restore.
+  Keep an independent backup for data you cannot afford to lose.
 - **Empty evidence is refusal.** A probe that cannot run returns `None`, and `None` is never
   interpreted as "cold". ssh failure cannot manufacture cold evidence.
 - **Pin lists only protect.** Config unreadable ⇒ empty pin list, never a widened one.
 - **Policy is required.** No `workspace_pager_policy.json` ⇒ `REFUSE_PAGER_POLICY_UNREADABLE`, not defaults.
 - **One grace clock.** `pressure_waiting()` and `eviction_candidates()` share it (a mismatch
   once hid a 79 GB asset for 18 h — LESSONS §3).
+
+## Reading progress
+
+| Evidence for the same version | What it establishes |
+|---|---|
+| Uploaded or cloud-confirmed parts | Transfer progress. The source can still be present. |
+| `RESTORE_PREFLIGHT_PASS` | The planner checked the parts and disk budget. No restore has run. |
+| `PLAINTEXT_STREAM_PASS` | One part passed its stream checks. Other parts or extraction can still fail. |
+| `RESTORE_PASS` | All selected parts passed and the extracted tree was published. Compare its contents with the expected version before claiming a verified recovery. |
+| `EVICT_PASS` with `source_deleted=true` | Local absence and catalog/page postconditions passed. The reported bytes describe the asset. Measure free space on the same filesystem before and after to assess actual capacity recovered. |
+
+Record transfers, restores and completed evictions separately. After an interruption,
+reconcile the original version, local path and ledgers before considering any retry.
+See [archive evidence](docs/ARCHITECTURE.md#archive-evidence) for the individual checks.
+
+## Backing up pager state
+
+Run `python3 pager/pager_db_backup.py` for a private SQL gzip containing `pages`,
+`pager_meta` and `asset_file_sources` from one SQLite read transaction. Use `--full`
+for a complete SQLite copy including the search index and committed WAL changes.
+Both modes sync a private temporary file in the destination directory before atomic
+replacement. A failed write, sync or rename leaves the previous backup available.
+
+The dump contains private paths and is unencrypted. Keep it outside the repository.
+Practice recovery on a separate database with the matching schema. Only restore trusted
+SQL. Run `ws page sync` and check search coverage against the manifests. Unchanged
+manifest fingerprints can skip reimport, so use a full copy when you need a complete
+index immediately. A pager backup covers control data only.
 
 ## Quick start
 
@@ -78,8 +111,8 @@ python3 pager/ws page alerts            # machine-readable alert list for a dash
 Tests (no network, no cloud, no GPG key needed):
 
 ```bash
-(cd pager   && python3 -m unittest discover -s . -p 'test_*.py')   # 213 tests
-(cd archive && python3 -m unittest discover -s . -p 'test_*.py')   # 10 tests
+(cd pager   && python3 -m unittest discover -s . -p 'test_*.py')
+(cd archive && python3 -m unittest discover -s . -p 'test_*.py')
 python3 pager/ws selftest
 ```
 

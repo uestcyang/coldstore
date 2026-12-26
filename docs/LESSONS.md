@@ -4,16 +4,15 @@ Every non-obvious check in this code has an incident behind it. These are the on
 "simplify" something.
 
 ## 1. "Cloud says present" is not the same as "cloud-confirmed head"
-An earlier executor deleted source as soon as the cloud reported a shard present. A later restore
-test failed on a shard that was present but truncated. The fix was not a mandatory download-back
-before every delete (that was tried, then retired as the `trust-the-cloud` operator policy: it
-serialised every eviction through the control host's desktop client). The current contract is:
-cloud-confirmed *head* (ledger/catalog, sizes match) + strict cloud audit fresh + live source still
-equal to the archive-time snapshot + full local re-hash against the per-version manifest + no open
-handles → delete. On the last real run this meant tens of thousands of files re-hashed in seconds
-before deletion — cheap insurance. Restore tests still exist and are recorded when run; they are
-evidence, not a gate. Residual risk is explicit: provider-side corruption after confirmation is only
-caught by a later restore or by the replicated three-copy metadata making the loss describable.
+An earlier executor deleted a source when the cloud reported a shard present.
+A later restore failed because the shard was truncated. Today the pager requires
+a confirmed current version, matching archive-time evidence and safety checks.
+The v2 executor uses the comparator bound to its snapshot. The v3 batch executor
+also checks every local file against the expected digests and sizes.
+
+Both paths allow ordinary eviction without a fresh download. Keep any explicit
+batch readback requirement in force. Provider-side loss can remain undetected
+until a restore. Replicated manifests describe missing data but cannot recover it.
 
 ## 2. Read-only engines look stone cold
 Liveness is `find -newermt`, i.e. modification time. Model weights are read by every job and
