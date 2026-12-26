@@ -81,6 +81,24 @@ Record transfers, restores and completed evictions separately. After an interrup
 reconcile the original version, local path and ledgers before considering any retry.
 See [archive evidence](docs/ARCHITECTURE.md#archive-evidence) for the individual checks.
 
+## Count files in the current archive
+
+A keyword search may find the same path in several historical indexes. To count
+one asset at its committed version, run the following read-only command.
+
+```sh
+python3 archive/vault_v2_versions.py inventory --workspace "$COLDSTORE_ARCHIVE_WS" --asset example
+```
+
+The command checks the head's part receipt, locates the version-specific search
+manifest, verifies its compressed digest, then checks its members and totals.
+It refuses conflicting bindings, duplicate paths or a changed head. It reports
+file bytes, archive stream bytes and encrypted bytes separately. Use the restore
+preflight for the actual space requirement, including staging and free-space reserves.
+
+This check uses local metadata only. A successful result gives no evidence of
+current remote availability or a completed restore and grants no eviction authority.
+
 ## Backing up pager state
 
 Run `python3 pager/pager_db_backup.py` for a private SQL gzip containing `pages`,

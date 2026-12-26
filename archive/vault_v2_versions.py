@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import hashlib
 import json
 import os
 import re
 import tempfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -287,6 +289,79 @@ class VersionStore:
             raise VersionRefused("REFUSE_CURRENT_VERSION_RECEIPT_HASH_MISMATCH")
         return rows
 
+    def inventory(self, asset_id):
+        """Count only the search manifest bound to this committed version."""
+        head = self.head(asset_id)
+        if not head:
+            raise VersionRefused("REFUSE_ASSET_WITHOUT_CURRENT_HEAD")
+        version = head.get("version_id")
+        if (head.get("asset_id") != asset_id or not isinstance(version, str)
+                or not SHA256_RE.fullmatch(version)):
+            raise VersionRefused("REFUSE_INVENTORY_HEAD_IDENTITY")
+        try:
+            parts = self.head_rows(asset_id)
+            if version_id_for_rows(parts) != version:
+                raise VersionRefused("REFUSE_INVENTORY_HEAD_CHANGED")
+            plain = sum(int(row[4]) for row in parts)
+            cipher = sum(int(row[6]) for row in parts)
+            if (len(parts), plain, cipher) != (
+                    head["part_count"], head["plaintext_bytes"], head["encrypted_bytes"]):
+                raise VersionRefused("REFUSE_INVENTORY_HEAD_TOTALS")
+            if any(int(row[4]) < 0 or int(row[6]) < 0 for row in parts):
+                raise VersionRefused("REFUSE_INVENTORY_NEGATIVE_PART")
+            # Historical rows may coexist with the selected head. A conflicting
+            # digest for that same head requires reconciliation by its owner.
+            bindings = set()
+            ledger = self.root / "cloud_asset_version_manifests.tsv"
+            with ledger.open(encoding="utf-8", newline="") as stream:
+                for row in csv.reader(stream, delimiter="\t"):
+                    if len(row) < 3 or row[0] != asset_id or row[2] != version:
+                        continue
+                    if (len(row) < 7 or not SHA256_RE.fullmatch(row[3])
+                            or not SHA256_RE.fullmatch(row[4])):
+                        raise VersionRefused("REFUSE_INVENTORY_BINDING")
+                    bindings.add((row[3], row[4], int(row[5]), int(row[6])))
+            if len(bindings) != 1:
+                raise VersionRefused("REFUSE_INVENTORY_NO_UNIQUE_BINDING")
+            _, digest, expected_count, expected_bytes = bindings.pop()
+            suffix = "jsonl.gz"
+            identity = hashlib.sha256(
+                "|".join((asset_id, version, suffix, digest)).encode()
+            ).hexdigest()
+            path = self.root / "manifests" / f"verified-{identity}.{suffix}"
+            if path.is_symlink() or not path.is_file():
+                raise VersionRefused("REFUSE_INVENTORY_MANIFEST_MISSING")
+            paths = set()
+            total = 0
+            with path.open("rb") as raw:
+                hasher = hashlib.sha256()
+                for block in iter(lambda: raw.read(1024 * 1024), b""):
+                    hasher.update(block)
+                if hasher.hexdigest() != digest:
+                    raise VersionRefused("REFUSE_INVENTORY_MANIFEST_DIGEST")
+                raw.seek(0)
+                with gzip.open(raw, "rt", encoding="utf-8") as manifest:
+                    for line in manifest:
+                        item = json.loads(line)
+                        name, size = item["relative_path"], item["size"]
+                        if (item["asset_id"] != asset_id or type(size) is not int
+                                or size < 0 or not isinstance(name, str)
+                                or not name or "\x00" in name or name in paths
+                                or any(p in ("", ".", "..") for p in name.split("/"))):
+                            raise VersionRefused("REFUSE_INVENTORY_MEMBER")
+                        paths.add(name)
+                        total += size
+            if (len(paths), total) != (expected_count, expected_bytes):
+                raise VersionRefused("REFUSE_INVENTORY_TOTALS")
+        except (KeyError, TypeError, ValueError, OSError, EOFError, csv.Error, zlib.error) as exc:
+            raise VersionRefused("REFUSE_INVENTORY_UNREADABLE") from exc
+        if self.head(asset_id) != head:
+            raise VersionRefused("REFUSE_INVENTORY_HEAD_CHANGED")
+        return {"asset_id": asset_id, "version_id": version,
+                "search_manifest_sha256": digest, "file_count": len(paths),
+                "file_bytes": total, "archive_plaintext_bytes": plain,
+                "encrypted_bytes": cipher, "part_count": len(parts)}
+
     def bootstrap_confirmed(self):
         latest_roots = {}
         try:
@@ -380,11 +455,16 @@ def main():
     commit.add_argument("--root", required=True)
     commit.add_argument("--version-id")
     sub.add_parser("bootstrap-confirmed")
+    inventory = sub.add_parser("inventory", help="Read current manifest totals without restoring")
+    inventory.add_argument("--asset", required=True)
+    inventory.add_argument("--workspace", type=Path, default=WS)
     sub.add_parser("status")
     sub.add_parser("gc-plan")
     args = parser.parse_args()
     store = VersionStore()
-    if args.command == "stage-ledger":
+    if args.command == "inventory":
+        result = VersionStore(args.workspace).inventory(args.asset)
+    elif args.command == "stage-ledger":
         result = store.stage(args.asset, args.root,
                              store.latest_ledger_rows(args.asset, args.root))
     elif args.command == "commit":
