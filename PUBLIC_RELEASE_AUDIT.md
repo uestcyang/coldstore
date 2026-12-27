@@ -97,3 +97,17 @@ review are separate release steps. No live cloud operation was part of these tes
 The page table contains sensitive metadata. Private file permissions and atomic
 replacement protect local generation handling. Keep backups encrypted separately
 when storing or transferring them. A pager snapshot alone cannot recover an asset.
+
+## J. Optional logical group planner
+
+The group planner adds a read-only command, synthetic examples and offline
+tests. It uses the existing version and manifest checks. The upload transport,
+active pager policy and deletion executor are unchanged. Plans expose asset
+IDs, grouping, activity decisions and version digests. Keep input and output
+outside the public tree. Completeness and freshness of business-use evidence
+depend on the application that exports the observation.
+
+The isolated Linux checkout ran 25 archive tests and 221 pager tests with
+two pager skips. The empty test home lacked a page table, and the optional
+control-host WebSocket probe was unavailable. The workspace CLI passed 67
+assertions. No user assets, cloud credentials or live transfers were needed.

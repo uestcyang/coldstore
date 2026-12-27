@@ -81,6 +81,13 @@ Record transfers, restores and completed evictions separately. After an interrup
 reconcile the original version, local path and ledgers before considering any retry.
 See [archive evidence](docs/ARCHITECTURE.md#archive-evidence) for the individual checks.
 
+## Plan across volumes
+
+[Group related assets](docs/asset-groups.md) to protect shared dependencies
+and active subdirectories. The optional read-only planner proposes warm
+copies after seven idle days, prioritizes restores and tracks disk pressure
+per volume. Try the offline example before supplying a real version store.
+
 ## Count files in the current archive
 
 A keyword search may find the same path in several historical indexes. To count
